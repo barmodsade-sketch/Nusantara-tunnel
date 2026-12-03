@@ -1,0 +1,788 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# shellcheck disable=SC1090
+source "${TUNNEL_LIB:-/usr/local/lib/tunnel-lib}"
+
+# DB: user|pass|exp|limit_ip|quota_gb|status|lock_until
+DB_PATH="${DB_PATH:-/etc/tunnel/ssh-accounts.db}"
+NGINX_CONF="/etc/nginx/sites-available/tunneling"
+OVPN_STATUS="${OVPN_STATUS:-/var/log/openvpn/openvpn-status.log}"
+OVPN_TCP_STATUS="${OVPN_TCP_STATUS:-/var/log/openvpn/openvpn-tcp-status.log}"
+OVPN_SOCK="/run/openvpn-server.sock"
+OVPN_TCP_SOCK="/run/openvpn-tcp.sock"
+OVPN_STATE="${USAGE_DIR}/ovpn.state"
+SSH_PORT_FILTER='( sport = :22 or sport = :109 or sport = :143 or sport = :442 )'
+SSH_PORT_LIST="22,109,143,442"
+
+mkdir -p "$(dirname "$DB_PATH")" "$USAGE_DIR"
+touch "$DB_PATH"
+
+get_host() {
+    local domain=""
+    [[ -f "$NGINX_CONF" ]] && domain=$(grep -oP 'server_name\s+\K[^;\s_]+' "$NGINX_CONF" 2>/dev/null | head -n1 || true)
+    if [[ -n "$domain" && "$domain" != "yourdomain.com" ]]; then echo "$domain"; return; fi
+    curl -s4 --max-time 5 icanhazip.com 2>/dev/null || echo "127.0.0.1"
+}
+get_ip() { curl -s4 --max-time 5 icanhazip.com 2>/dev/null || echo "127.0.0.1"; }
+
+row_of() { awk -F'|' -v u="$1" '$1==u {print; exit}' "$DB_PATH"; }
+
+# db_update <user> <kolom> <nilai> [<kolom> <nilai> ...]   (kolom 1-based)
+db_update() {
+    local user="$1"; shift
+    local tmp; tmp=$(mktemp)
+    if awk -F'|' -v OFS='|' -v u="$user" -v sets="$*" '
+        BEGIN { n = split(sets, a, " ") }
+        $1 == u {
+            for (i = NF + 1; i <= 7; i++) $i = ""
+            if ($4 == "") $4 = 0; if ($5 == "") $5 = 0; if ($6 == "") $6 = "ACTIVE"; if ($7 == "") $7 = 0
+            for (i = 1; i <= n; i += 2) $(a[i]) = a[i+1]
+        }
+        { print }' "$DB_PATH" > "$tmp"; then
+        if [[ -s "$tmp" || ! -s "$DB_PATH" ]]; then
+            safe_write_file "$DB_PATH" "$tmp" 600 --allow-empty
+        fi
+    fi
+    rm -f "$tmp"
+}
+
+user_exists() { id "$1" >/dev/null 2>&1 && [[ -n "$(row_of "$1")" ]]; }
+need_user() { user_exists "$1" || { echo "[-] Akun '$1' tidak ditemukan."; exit 1; }; }
+
+# ---------------------------------------------------------------- OPENVPN
+ovpn_kill() {
+    local sock
+    for sock in "$OVPN_SOCK" "$OVPN_TCP_SOCK"; do
+        [[ -S "$sock" ]] || continue
+        printf 'kill %s\nquit\n' "$1" | timeout 3 socat - "UNIX-CONNECT:${sock}" >/dev/null 2>&1 || true
+    done
+}
+
+# Akumulasi byte OpenVPN (UDP & TCP) per sesi (status-version 2) ke file usage akun.
+cmd_ovpn_account() {
+    [[ -f "$OVPN_STATUS" || -f "$OVPN_TCP_STATUS" ]] || return 0
+    declare -A OLD=() NEW=()
+    local key b
+    if [[ -f "$OVPN_STATE" ]]; then
+        while read -r key b; do [[ -n "$key" ]] && OLD["$key"]="$b"; done < "$OVPN_STATE"
+    fi
+    local pair mode sf tag cn real virt v6 rx tx since sincet rest cur delta prev uf
+    for pair in "udp:${OVPN_STATUS}" "tcp:${OVPN_TCP_STATUS}"; do
+        mode="${pair%%:*}"; sf="${pair#*:}"
+        [[ -f "$sf" ]] || continue
+        while IFS=, read -r tag cn real virt v6 rx tx since sincet rest; do
+            [[ "$tag" == "CLIENT_LIST" && "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]] || continue
+            key="${mode}|${cn}|${real}|${sincet}"
+            cur=$((rx + tx))
+            delta=$((cur - ${OLD[$key]:-0}))
+            [[ $delta -lt 0 ]] && delta=$cur
+            NEW["$key"]="$cur"
+            if [[ $delta -gt 0 ]]; then
+                uf="${USAGE_DIR}/ssh_${cn}.bytes"
+                prev=$(get_bytes "ssh_${cn}")
+                echo $((prev + delta)) > "$uf"
+            fi
+        done < "$sf"
+    done
+    : > "${OVPN_STATE}.tmp"
+    for key in "${!NEW[@]}"; do echo "$key ${NEW[$key]}" >> "${OVPN_STATE}.tmp"; done
+    mv "${OVPN_STATE}.tmp" "$OVPN_STATE"
+}
+
+write_ovpn_client_if_missing() {
+    local out="$1" proto="$2" port="$3" extra="${4:-}" host
+    [[ -f "$out" ]] && return 0
+    [[ -f /etc/openvpn/server/ca.crt && -f /etc/openvpn/server/ta.key ]] || return 0
+    host=$(get_host)
+    cat > "$out" << OVPNEOF
+client
+dev tun
+proto ${proto}
+remote ${host} ${port}
+${extra}resolv-retry infinite
+nobind
+persist-key
+persist-tun
+auth-user-pass
+cipher AES-256-CBC
+remote-cert-tls server
+key-direction 1
+verb 3
+<ca>
+$(cat /etc/openvpn/server/ca.crt)
+</ca>
+<tls-auth>
+$(cat /etc/openvpn/server/ta.key)
+</tls-auth>
+OVPNEOF
+}
+
+ensure_ovpn_unit() {
+    local conf="$1" unit="$2" status_file="$3" sock="$4" changed=0
+    [[ -f "$conf" ]] || return 1
+    if ! grep -q '^status-version 2' "$conf"; then
+        sed -i -E "s|^status .*|status ${status_file} 10|" "$conf"
+        echo "status-version 2" >> "$conf"; changed=1
+    fi
+    if ! grep -q '^management ' "$conf"; then
+        echo "management ${sock} unix" >> "$conf"; changed=1
+    fi
+    if [[ "${IDLE_DISCONNECT_ENABLED:-0}" -eq 1 ]]; then
+        local idle_s=$(( ${IDLE_KICK_MINS:-5} * 60 ))
+        if ! grep -qx "inactive ${idle_s}" "$conf"; then
+            sed -i '/^inactive /d' "$conf"
+            echo "inactive ${idle_s}" >> "$conf"; changed=1
+        fi
+    else
+        if grep -q '^inactive ' "$conf"; then
+            sed -i '/^inactive /d' "$conf"; changed=1
+        fi
+    fi
+    if [[ $changed -eq 0 ]] && systemctl is-active "$unit" >/dev/null 2>&1; then
+        if [[ ! -S "$sock" ]] || { [[ -f "$status_file" ]] && ! grep -q '^HEADER,CLIENT_LIST' "$status_file" 2>/dev/null; }; then
+            changed=1
+        fi
+    fi
+    if [[ $changed -eq 1 ]]; then
+        systemctl restart "$unit" >/dev/null 2>&1 || true
+        return 0
+    fi
+    return 2
+}
+
+cmd_ensure_openvpn() {
+    local any_changed=0 iface
+    if [[ -f /etc/openvpn/server.conf ]]; then
+        ensure_ovpn_unit /etc/openvpn/server.conf openvpn@server "$OVPN_STATUS" "$OVPN_SOCK" && any_changed=1 || true
+    else
+        echo "[-] /etc/openvpn/server.conf tidak ada."
+    fi
+
+    if [[ ! -f /etc/openvpn/tcp.conf && -f /etc/openvpn/server/ca.crt && -f /etc/openvpn/server/ta.key ]]; then
+        local ovpn_pam="/usr/lib/openvpn/openvpn-plugin-auth-pam.so" ovpn_ver ovpn_cipher_extra=""
+        if [[ ! -f "$ovpn_pam" ]]; then
+            ovpn_pam=$(find /usr/lib /usr/lib64 -name 'openvpn-plugin-auth-pam.so' 2>/dev/null | head -n1 || true)
+            [[ -z "$ovpn_pam" ]] && ovpn_pam="/usr/lib/openvpn/openvpn-plugin-auth-pam.so"
+        fi
+        ovpn_ver=$( (openvpn --version 2>/dev/null || true) | awk 'NR==1{print $2}' )
+        [[ -z "$ovpn_ver" ]] && ovpn_ver="2.4"
+        if [[ "$(printf '%s\n2.5\n' "$ovpn_ver" | sort -V | head -n1)" == "2.5" ]]; then
+            ovpn_cipher_extra=$'data-ciphers AES-256-GCM:AES-128-GCM:AES-256-CBC\ndata-ciphers-fallback AES-256-CBC'
+        fi
+        mkdir -p /var/log/openvpn
+        cat <<EOF > /etc/openvpn/tcp.conf
+port 1194
+proto tcp
+dev tun
+ca   /etc/openvpn/server/ca.crt
+cert /etc/openvpn/server/server.crt
+key  /etc/openvpn/server/server.key
+dh   /etc/openvpn/server/dh.pem
+tls-auth /etc/openvpn/server/ta.key 0
+server 10.9.1.0 255.255.255.0
+ifconfig-pool-persist /var/log/openvpn/ipp-tcp.txt
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 1.1.1.1"
+push "dhcp-option DNS 8.8.8.8"
+keepalive 10 120
+cipher AES-256-CBC
+${ovpn_cipher_extra}
+user nobody
+group nogroup
+persist-key
+persist-tun
+status /var/log/openvpn/openvpn-tcp-status.log 10
+status-version 2
+management /run/openvpn-tcp.sock unix
+verb 3
+plugin ${ovpn_pam} login
+verify-client-cert none
+username-as-common-name
+EOF
+        if [[ "${IDLE_DISCONNECT_ENABLED:-0}" -eq 1 ]]; then
+            echo "inactive $(( ${IDLE_KICK_MINS:-5} * 60 ))" >> /etc/openvpn/tcp.conf
+        fi
+        iface=$(ip route show default 2>/dev/null | awk '{print $5}' | head -n1 || true)
+        [[ -z "$iface" ]] && iface="eth0"
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -t nat -C POSTROUTING -s 10.9.1.0/24 -o "$iface" -j MASQUERADE 2>/dev/null || \
+                iptables -t nat -A POSTROUTING -s 10.9.1.0/24 -o "$iface" -j MASQUERADE 2>/dev/null || true
+        fi
+        systemctl enable --now openvpn@tcp >/dev/null 2>&1 || true
+        any_changed=1
+    elif [[ -f /etc/openvpn/tcp.conf ]]; then
+        ensure_ovpn_unit /etc/openvpn/tcp.conf openvpn@tcp "$OVPN_TCP_STATUS" "$OVPN_TCP_SOCK" && any_changed=1 || true
+    fi
+
+    mkdir -p /etc/openvpn/client
+    write_ovpn_client_if_missing /etc/openvpn/client/client-udp-1194.ovpn udp 1194
+    write_ovpn_client_if_missing /etc/openvpn/client/client-tcp-1194.ovpn tcp 1194
+    write_ovpn_client_if_missing /etc/openvpn/client/client-ssl-990.ovpn  tcp 990  "# OpenVPN SSL via HAProxy (:990)"$'\n'
+    write_ovpn_client_if_missing /etc/openvpn/client/client-ws-ssl.ovpn   tcp 443  "# OpenVPN WebSocket SSL via Nginx/HAProxy (:443 path /ovpn)"$'\n'
+
+    if [[ $any_changed -eq 1 ]]; then
+        echo "[+] OpenVPN UDP & TCP dikonfigurasi ulang (status-version 2 + management socket)."
+    else
+        echo "[+] OpenVPN UDP & TCP sudah up-to-date."
+    fi
+}
+
+# ---------------------------------------------------------------- IPTABLES
+# Pemakaian SSH = bytes_acked + bytes_received socket sesi sshd (dua arah, semua jalur: 22/109/143/442/WS/SSL).
+# Dihitung per-selisih (delta) tiap dipanggil; state di ssh.state.
+cmd_ssh_account() {
+    command -v ss >/dev/null 2>&1 || return 0
+    local state="${USAGE_DIR}/ssh.state" name peer cur key prev delta
+    declare -A OLD=() NEW=() VALID=()
+    local u
+    while IFS='|' read -r u _rest; do [[ -n "$u" ]] && VALID["$u"]=1; done < "$DB_PATH"
+    if [[ -f "$state" ]]; then
+        while read -r key prev; do [[ -n "$key" ]] && OLD["$key"]="$prev"; done < "$state"
+    fi
+    while read -r name peer cur _pid; do
+        [[ -n "$name" && -n "${VALID[$name]:-}" && "$cur" =~ ^[0-9]+$ ]] || continue
+        key="${name}|${peer}"
+        delta=$((cur - ${OLD[$key]:-0}))
+        [[ $delta -lt 0 ]] && delta=$cur
+        NEW["$key"]="$cur"
+        if [[ $delta -gt 0 ]]; then
+            echo $(( $(get_bytes "ssh_${name}") + delta )) > "${USAGE_DIR}/ssh_${name}.bytes"
+        fi
+    done < <(ss_scan)
+    : > "${state}.tmp"
+    for key in "${!NEW[@]}"; do echo "$key ${NEW[$key]}" >> "${state}.tmp"; done
+    mv "${state}.tmp" "$state"
+}
+flush_ssh_counters() { cmd_ssh_account; }
+
+sync_vpn_block() {
+    iptables -N TUNNEL_VPNBLOCK 2>/dev/null || true
+    iptables -C FORWARD -j TUNNEL_VPNBLOCK 2>/dev/null || iptables -I FORWARD 1 -j TUNNEL_VPNBLOCK
+    iptables -F TUNNEL_VPNBLOCK
+    [[ -f "$OVPN_STATUS" || -f "$OVPN_TCP_STATUS" ]] || return 0
+    declare -A FULL=()
+    local user _p exp lip qgb st _lu
+    while IFS='|' read -r user _p exp lip qgb st _lu; do
+        [[ -z "$user" || "${st:-ACTIVE}" != "ACTIVE" ]] && continue
+        quota_is_full "$(get_bytes "ssh_${user}")" "${qgb:-0}" && FULL["$user"]=1
+    done < "$DB_PATH"
+    [[ ${#FULL[@]} -eq 0 ]] && return 0
+    local sf tag cn real virt rest
+    for sf in "$OVPN_STATUS" "$OVPN_TCP_STATUS"; do
+        [[ -f "$sf" ]] || continue
+        while IFS=, read -r tag cn real virt rest; do
+            [[ "$tag" == "CLIENT_LIST" && -n "${FULL[$cn]:-}" && -n "$virt" ]] || continue
+            iptables -A TUNNEL_VPNBLOCK -s "$virt" -j DROP
+            iptables -A TUNNEL_VPNBLOCK -d "$virt" -j DROP
+        done < "$sf"
+    done
+}
+
+# Hitung kuota (cmd_ssh_account) & blokir internet akun yang kuotanya habis (TUNNEL_BLOCK).
+# Koneksi SSH-nya (sport 22/109/143/442) dibiarkan hidup, semua trafik lain milik UID di-DROP => timeout.
+cmd_sync_iptables() {
+    cmd_ssh_account
+    command -v iptables >/dev/null 2>&1 || return 0
+    local user _p exp lip qgb st _lu uid
+    iptables -N TUNNEL_BLOCK 2>/dev/null || true
+    iptables -C OUTPUT -j TUNNEL_BLOCK 2>/dev/null || iptables -I OUTPUT 1 -j TUNNEL_BLOCK
+    # Counting iptables versi lama dimatikan (diganti cmd_ssh_account) agar tidak terhitung dobel
+    if iptables -L TUNNEL_QUOTA -n >/dev/null 2>&1; then
+        iptables -D OUTPUT -j TUNNEL_QUOTA 2>/dev/null || true
+        iptables -F TUNNEL_QUOTA
+    fi
+    iptables -F TUNNEL_BLOCK
+    while IFS='|' read -r user _p exp lip qgb st _lu; do
+        [[ -z "$user" || "${st:-ACTIVE}" != "ACTIVE" ]] && continue
+        uid=$(id -u "$user" 2>/dev/null || true)
+        [[ -z "$uid" ]] && continue
+        if quota_is_full "$(get_bytes "ssh_${user}")" "${qgb:-0}"; then
+            iptables -A TUNNEL_BLOCK -m owner --uid-owner "$uid" -p tcp -m multiport --sports "$SSH_PORT_LIST" -j RETURN
+            iptables -A TUNNEL_BLOCK -m owner --uid-owner "$uid" -j DROP
+        fi
+    done < "$DB_PATH"
+    sync_vpn_block
+}
+
+# ---------------------------------------------------------------- LOGIN COUNT
+# "user peer bytes pid" per socket sesi SSH (user dibaca dari UID proses / judul proses sshd/sshd-session)
+ss_scan() {
+    command -v ss >/dev/null 2>&1 || return 0
+    local peer users cur pids pid line puser pargs cand name mpid
+    while read -r peer users cur; do
+        [[ -n "$peer" && -n "$users" ]] || continue
+        name=""; mpid=0
+        pids=$(grep -o 'pid=[0-9]*' <<< "$users" 2>/dev/null | cut -d= -f2 || true)
+        for pid in $pids; do
+            line=$(ps -o user=,args= -p "$pid" 2>/dev/null || true)
+            [[ -n "$line" ]] || continue
+            read -r puser pargs <<< "$line"
+            case "${puser:-}" in
+                ""|root|sshd|_sshd|nobody) ;;
+                *) name="$puser"; mpid="$pid"; break ;;
+            esac
+            cand=$(sed -nE 's/^sshd(-session)?: ([^@[:space:]]+)([@[:space:]]|$).*/\2/p' <<< "${pargs:-}" || true)
+            case "$cand" in
+                ""|unknown|\[*|/*) ;;
+                *) name="$cand"; mpid="$pid"; break ;;
+            esac
+        done
+        if [[ -n "$name" ]]; then
+            echo "$name $peer ${cur:-0} ${mpid:-0}"
+        fi
+    done < <(ss -Htinp state established $SSH_PORT_FILTER 2>/dev/null | awk '
+        /^[ \t]/ {
+            a = 0; r = 0
+            if (match($0, /bytes_acked:[0-9]+/))    a = substr($0, RSTART + 12, RLENGTH - 12) + 0
+            if (match($0, /bytes_received:[0-9]+/)) r = substr($0, RSTART + 15, RLENGTH - 15) + 0
+            if (peer != "" && users != "") printf "%s %s %.0f\n", peer, users, a + r
+            peer = ""; users = ""; next
+        }
+        {
+            peer = ($1 ~ /^[0-9]+$/) ? $4 : $5
+            users = ""
+            if (match($0, /users:\([^ \t]+\)/)) users = substr($0, RSTART, RLENGTH)
+        }')
+    return 0
+}
+
+# Putus sesi SSH milik akun DB yang idle tanpa transfer byte selama >= IDLE_KICK_MINS menit.
+# Tidak pernah menyentuh sesi root/sistem; hanya memutus PID sesi yang idle.
+cmd_kick_idle() {
+    local idle_file="${USAGE_DIR}/ssh.idle"
+    if [[ "${IDLE_DISCONNECT_ENABLED:-0}" -ne 1 ]]; then
+        rm -f "$idle_file"
+        return 0
+    fi
+    local max_idle="${1:-${IDLE_KICK_MINS:-5}}"
+    [[ "$max_idle" =~ ^[0-9]+$ && "$max_idle" -gt 0 ]] || return 0
+    command -v ss >/dev/null 2>&1 || return 0
+    declare -A VALID=() OLD_B=() OLD_M=() NEW_B=() NEW_M=()
+    local u key b m name peer cur pid mins powner
+    while IFS='|' read -r u _rest; do [[ -n "$u" ]] && VALID["$u"]=1; done < "$DB_PATH"
+    if [[ -f "$idle_file" ]]; then
+        while read -r key b m; do
+            [[ -n "$key" && "$b" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ ]] || continue
+            OLD_B["$key"]="$b"; OLD_M["$key"]="$m"
+        done < "$idle_file"
+    fi
+    while read -r name peer cur pid; do
+        [[ -n "$name" && -n "${VALID[$name]:-}" && "$cur" =~ ^[0-9]+$ ]] || continue
+        key="${name}|${peer}"
+        if [[ -n "${OLD_B[$key]:-}" && "$cur" -le "${OLD_B[$key]}" ]]; then
+            mins=$(( ${OLD_M[$key]:-0} + 1 ))
+        else
+            mins=0
+        fi
+        if [[ "$mins" -ge "$max_idle" && "${pid:-0}" =~ ^[0-9]+$ && "${pid:-0}" -gt 1 ]]; then
+            powner=$(ps -o user= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
+            if [[ "$powner" == "$name" ]]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                echo "SSH IDLE (${mins}m) kicked: ${name} (${peer})"
+                continue
+            fi
+        fi
+        NEW_B["$key"]="$cur"; NEW_M["$key"]="$mins"
+    done < <(ss_scan)
+    : > "${idle_file}.tmp"
+    for key in "${!NEW_B[@]}"; do echo "$key ${NEW_B[$key]} ${NEW_M[$key]}" >> "${idle_file}.tmp"; done
+    mv "${idle_file}.tmp" "$idle_file"
+}
+
+# "user key" per sesi SSH aktif. Peer loopback (ssh-ws / SSH-SSL) dihitung per koneksi.
+ssh_sessions() {
+    local name peer cur _pid ip port key
+    while read -r name peer cur _pid; do
+        ip="${peer%:*}"; port="${peer##*:}"; ip="${ip#[}"; ip="${ip%]}"
+        case "$ip" in 127.*|::1|::ffff:127.*) key="ws-${port}" ;; *) key="${ip#::ffff:}" ;; esac
+        echo "$name $key"
+    done < <(ss_scan) | sort -u
+}
+
+ovpn_sessions() {
+    local pair mode sf
+    for pair in "ovpn-udp:${OVPN_STATUS}" "ovpn-tcp:${OVPN_TCP_STATUS}"; do
+        mode="${pair%%:*}"; sf="${pair#*:}"
+        [[ -f "$sf" ]] || continue
+        awk -F, -v m="$mode" '$1=="CLIENT_LIST"{ split($3,a,":"); print $2, m "-" a[1] }' "$sf"
+    done | sort -u
+}
+
+# "user jumlah"
+cmd_login_counts() {
+    { ssh_sessions; ovpn_sessions; } | sort -u | awk -v db="$DB_PATH" '
+        BEGIN { FS="|"; while ((getline l < db) > 0) { split(l, f, "|"); ok[f[1]] = 1 } FS=" " }
+        ($1 in ok) { c[$1]++ }
+        END { for (u in c) print u, c[u] }'
+}
+
+# ---------------------------------------------------------------- TAMPILAN
+print_detail() {
+    local user="$1" pass="$2" dur="$3" exp_str="$4" lip="$5" qgb="$6" st="$7" lu="${8:-0}"
+    local ip domain lip_lbl q_lbl used st_lbl="$st" bug="${BUG_HOST:-Masukan_Bug}" sname="${SCRIPT_NAME:-$CLIENT_NAME}"
+    local acc_file="/var/www/html/ssh-${user}.txt"
+    ip=$(get_ip); domain=$(get_host)
+    used=$(fmt_used "$(get_bytes "ssh_${user}")")
+    lip_lbl=$([[ "$lip" -eq 0 ]] && echo "Unlimited" || echo "${lip}")
+    q_lbl=$([[ "$qgb" -eq 0 ]] && echo "${used} / Unlimited" || echo "${used} / ${qgb}GB")
+    if [[ "$st" == "LOCKED_IP" && "$lu" -gt 0 ]]; then
+        st_lbl="LOCKED_IP (buka dalam $(fmt_remaining $((lu - $(date +%s)))))"
+    fi
+
+    local has_udp=0 has_sdns=0 sd_ns="" sd_dns="1.1.1.1" sd_pub=""
+    local sd_bin="${SDNS_BIN:-/usr/local/bin/dnstt-server}"
+    local sd_conf="${SDNS_CONF:-/etc/slowdns/slowdns.conf}"
+    local sd_pub_f="${SDNS_PUB:-/etc/slowdns/server.pub}"
+    if [[ -x "${UDP_BIN:-/usr/local/bin/udp-custom}" && -f "${UDP_UNIT:-/etc/systemd/system/udp-custom.service}" ]]; then
+        has_udp=1
+    fi
+    if [[ -x "$sd_bin" && -f "$sd_conf" ]]; then
+        if [[ ! -s "$sd_pub_f" && -x /usr/local/lib/tunnel-plus/slowdns.sh ]]; then
+            /usr/local/lib/tunnel-plus/slowdns.sh ensure-key >/dev/null 2>&1 || true
+        fi
+        has_sdns=1
+        sd_ns=$(awk -F= '/^SLOWDNS_NS=/{gsub(/^"|"$/,"",$2); print $2; exit}' "$sd_conf" 2>/dev/null || true)
+        sd_dns=$(awk -F= '/^SLOWDNS_DNS=/{gsub(/^"|"$/,"",$2); print $2; exit}' "$sd_conf" 2>/dev/null || true)
+        [[ -s "$sd_pub_f" ]] && sd_pub=$(tr -d '\r\n' < "$sd_pub_f" 2>/dev/null || true)
+        sd_dns="${sd_dns:-1.1.1.1}"
+    fi
+
+    local out
+    out=$(
+        echo "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓"
+        printf "┃  %-44s┃\n" "SSH & OPENVPN ACCOUNT"
+        echo "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛"
+        echo "  Username   : ${user}"
+        echo "  Password   : ${pass}"
+        echo "  Status     : ${st_lbl}"
+        echo "  Limit IP   : ${lip_lbl}"
+        echo "  Quota      : ${q_lbl}"
+        echo "  Expired    : ${dur} (${exp_str})"
+        echo ""
+        echo "  ▸ SERVER & PORTS"
+        echo "  Host       : ${domain}"
+        echo "  OpenSSH    : 22, 109, 143, 442"
+        echo "  WS / TLS   : 80, 443"
+        echo "  OHP        : 8181 (SSH) • 8383 (OVPN)"
+        echo "  BadVPN     : 7100, 7200, 7300"
+        echo "  OpenVPN    : 1194 (UDP/TCP) • 990 (SSL) • 443 (/ovpn)"
+        if [[ $has_udp -eq 1 ]]; then
+            echo "  UDP Custom : 1-65535"
+        fi
+        echo ""
+        echo "  ▸ QUICK FORMAT"
+        echo "  HTTP (80)  : ${domain}:80@${user}:${pass}"
+        echo "  TLS  (443) : ${domain}:443@${user}:${pass}"
+        if [[ $has_udp -eq 1 ]]; then
+            echo "  UDP Custom : ${domain}:1-65535@${user}:${pass}"
+        fi
+        if [[ $has_sdns -eq 1 ]]; then
+            echo ""
+            echo "  ▸ SLOWDNS"
+            echo "  Port       : 53 / 5300"
+            echo "  NS Domain  : ${sd_ns:-belum diatur}"
+            echo "  PubKey     : ${sd_pub:-belum tersedia}"
+            echo "  DNS        : ${sd_dns}"
+        fi
+        echo ""
+        echo "  ▸ PAYLOAD"
+        echo "  [WS]"
+        echo "  GET / HTTP/1.1[crlf]Host: [host][crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]"
+        echo ""
+        echo "  [TLS]"
+        echo "  GET wss://${domain}/ HTTP/1.1[crlf]Host: [host][crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]"
+        echo ""
+        echo "  [Enhanced]"
+        echo "  HEAD / HTTP/1.1[crlf]Host: ${bug}[crlf][crlf]PATCH / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf][split]HTTP/ 1[crlf][crlf]"
+        echo ""
+        echo "────────────────────────────────────────────────"
+        echo "  Powered by ${sname}"
+    )
+    printf '%s\n' "$out"
+    if [[ -d /var/www/html && -w /var/www/html ]]; then
+        printf '%s\n' "$out" > "$acc_file" 2>/dev/null || true
+    fi
+}
+
+cmd_check_users() {
+    flush_ssh_counters; cmd_ovpn_account
+    if [[ ! -s "$DB_PATH" ]]; then echo "Belum ada akun SSH/OVPN terdaftar."; return; fi
+    declare -A LC=()
+    local u c
+    while read -r u c; do [[ -n "$u" ]] && LC["$u"]="$c"; done < <(cmd_login_counts)
+    local user _p exp lip qgb st _lu
+    while IFS='|' read -r user _p exp lip qgb st _lu; do
+        [[ -z "$user" ]] && continue
+        echo "${user}|$(get_bytes "ssh_${user}")|${qgb:-0}|${lip:-0}|${LC[$user]:-0}|${st:-ACTIVE}"
+    done < "$DB_PATH" | render_users_table "USER LOGIN SSH"
+}
+
+cmd_list() {
+    if [[ ! -s "$DB_PATH" ]]; then echo "Belum ada akun SSH/OVPN terdaftar."; return; fi
+    flush_ssh_counters; cmd_ovpn_account
+    local now; now=$(date +%s)
+    printf "%-14s %-9s %-16s %-14s %s\n" "USER" "LIMIT IP" "KUOTA" "STATUS" "EXPIRED"
+    printf -- "-------------------------------------------------------------------------\n"
+    local user _p exp lip qgb st lu used ip_s q_s
+    while IFS='|' read -r user _p exp lip qgb st lu; do
+        [[ -z "$user" ]] && continue
+        lip=${lip:-0}; qgb=${qgb:-0}; st=${st:-ACTIVE}
+        used=$(get_bytes "ssh_${user}")
+        ip_s=$([[ "$lip" -eq 0 ]] && echo "Unl" || echo "${lip} IP")
+        q_s=$([[ "$qgb" -eq 0 ]] && echo "$(fmt_used "$used")/Unl" || echo "$(fmt_used "$used")/${qgb}GB")
+        [[ "$exp" -le "$now" ]] && st="EXPIRED"
+        [[ "$st" == "ACTIVE" ]] && quota_is_full "$used" "$qgb" && st="QUOTA_FULL"
+        printf "%-14s %-9s %-16s %-14s %s\n" "${user:0:13}" "$ip_s" "$q_s" "$st" "$(date -d "@${exp}" +"%Y-%m-%d %H:%M")"
+    done < "$DB_PATH"
+}
+
+cmd_list_locked() {
+    local now found=0 user _p exp lip qgb st lu rem purge_at
+    now=$(date +%s)
+    printf "%-16s %-14s %s\n" "USER" "STATUS" "KETERANGAN"
+    printf -- "-----------------------------------------------------\n"
+    while IFS='|' read -r user _p exp lip qgb st lu; do
+        [[ -z "$user" ]] && continue
+        case "${st:-ACTIVE}" in ACTIVE) continue ;; esac
+        rem="manual (menunggu unlock)"
+        if [[ "$st" == "LOCKED_IP" && "${lu:-0}" -gt 0 ]]; then
+            rem="auto-buka $(fmt_remaining $((lu - now))) lagi"
+        elif [[ "$st" == "EXPIRED" ]]; then
+            purge_at=$((exp + EXPIRED_PURGE_DAYS * 86400))
+            if [[ "$EXPIRED_PURGE_DAYS" -eq 0 || "$purge_at" -le "$now" ]]; then rem="segera dihapus permanen"
+            else rem="auto-hapus $(fmt_remaining $((purge_at - now))) lagi"; fi
+        fi
+        printf "%-16s %-14s %s\n" "${user:0:15}" "$st" "$rem"
+        found=1
+    done < "$DB_PATH"
+    [[ $found -eq 0 ]] && echo "Tidak ada akun yang sedang dikunci."
+    return 0
+}
+
+cmd_expired() {
+    local purge="${1:-}" now found=0 user _p exp st purge_at rem
+    now=$(date +%s)
+    printf "%-16s %-11s %-18s %s\n" "USER" "STATUS" "EXPIRED AT" "AUTO-HAPUS"
+    printf -- "---------------------------------------------------------------------\n"
+    while IFS='|' read -r user _p exp _l _q st _lu; do
+        [[ -z "$user" ]] && continue
+        if [[ "$exp" -le "$now" ]]; then
+            purge_at=$((exp + EXPIRED_PURGE_DAYS * 86400))
+            if [[ "$user" == trial-* || "$EXPIRED_PURGE_DAYS" -eq 0 || "$purge_at" -le "$now" ]]; then rem="segera"
+            else rem="$(fmt_remaining $((purge_at - now))) lagi"; fi
+            printf "%-16s %-11s %-18s %s\n" "$user" "${st:-EXPIRED}" "$(date -d "@${exp}" +"%Y-%m-%d %H:%M")" "$rem"
+            found=1
+        fi
+    done < "$DB_PATH"
+    [[ $found -eq 0 ]] && { echo "Tidak ada akun expired."; return; }
+    if [[ "$purge" == "purge" ]]; then
+        while IFS='|' read -r user _p exp _rest; do
+            [[ -z "$user" ]] && continue
+            [[ "$exp" -le "$now" ]] && cmd_del "$user"
+        done < <(cat "$DB_PATH")
+    fi
+}
+
+cmd_details() {
+    local row pass exp lip qgb st lu
+    need_user "$1"
+    row=$(row_of "$1")
+    IFS='|' read -r _ pass exp lip qgb st lu <<< "$row"
+    flush_ssh_counters; cmd_ovpn_account
+    print_detail "$1" "$pass" "-" "$(date -d "@${exp}" +"%Y-%m-%d %H:%M")" "${lip:-0}" "${qgb:-0}" "${st:-ACTIVE}" "${lu:-0}"
+}
+
+# ---------------------------------------------------------------- AKUN
+cmd_add() {
+    local user="$1" pass="$2" val="$3" unit="$4" lip="${5:-0}" qgb="${6:-0}"
+    [[ ! "$user" =~ ^[a-zA-Z0-9_-]+$ ]] && { echo "Username hanya boleh huruf, angka, _ dan -"; exit 1; }
+    [[ -z "$pass" ]] && { echo "Password tidak boleh kosong"; exit 1; }
+    [[ "$pass" == *"|"* || "$pass" == *$'\n'* || "$pass" == *$'\r'* ]] && { echo "Password tidak boleh mengandung karakter '|' atau baris baru"; exit 1; }
+    [[ ! "$val" =~ ^[0-9]+$ || "$val" -le 0 ]] && { echo "Durasi harus angka positif"; exit 1; }
+    [[ ! "$lip" =~ ^[0-9]+$ ]] && lip=0
+    [[ ! "$qgb" =~ ^[0-9]+$ ]] && qgb=0
+    if id "$user" >/dev/null 2>&1 || grep -q "^${user}|" "$DB_PATH"; then
+        echo "User '${user}' sudah ada!"; exit 1
+    fi
+    local now exp exp_date_sys dur_lbl exp_str
+    now=$(date +%s)
+    if [[ "$unit" == "m" ]]; then
+        exp=$((now + val * 60)); exp_date_sys=$(date -d "+1 day" +"%Y-%m-%d")
+        dur_lbl="${val} Menit (TRIAL)"; exp_str=$(date -d "@${exp}" +"%Y-%m-%d %H:%M:%S")
+    else
+        exp=$((now + val * 86400)); exp_date_sys=$(date -d "@${exp}" +"%Y-%m-%d")
+        dur_lbl="${val} Hari"; exp_str=$(date -d "@${exp}" +"%Y-%m-%d")
+    fi
+    useradd -e "$exp_date_sys" -s /bin/false -M "$user"
+    echo "${user}:${pass}" | chpasswd
+    echo 0 > "${USAGE_DIR}/ssh_${user}.bytes"
+    echo "${user}|${pass}|${exp}|${lip}|${qgb}|ACTIVE|0" >> "$DB_PATH"
+    cmd_sync_iptables
+    if [[ "$unit" == "m" ]]; then
+        systemd-run --on-active="${val}m" --unit="ssh-trial-${user}" /usr/local/bin/ssh-mgr del "$user" >/dev/null 2>&1 || true
+    fi
+    print_detail "$user" "$pass" "$dur_lbl" "$exp_str" "$lip" "$qgb" "ACTIVE" 0
+}
+
+cmd_kick() {
+    pkill -9 -u "$1" 2>/dev/null || true
+    ovpn_kill "$1"
+}
+
+cmd_del() {
+    local user="$1" tmp
+    cmd_kick "$user"
+    userdel -f "$user" 2>/dev/null || true
+    rm -f "${USAGE_DIR}/ssh_${user}.bytes"
+    tmp=$(mktemp)
+    if awk -F'|' -v u="$user" '$1 != u' "$DB_PATH" > "$tmp"; then
+        safe_write_file "$DB_PATH" "$tmp" 600 --allow-empty
+    fi
+    rm -f "$tmp"
+    cmd_sync_iptables
+    echo "[+] Akun SSH/OVPN '${user}' berhasil dihapus."
+}
+
+# lock <user> [STATUS] [lock_until_epoch]
+cmd_lock() {
+    local user="$1" st="${2:-LOCKED}" until_ts="${3:-0}"
+    need_user "$user"
+    [[ "$until_ts" =~ ^[0-9]+$ ]] || until_ts=0
+    passwd -l "$user" >/dev/null 2>&1 || true
+    cmd_kick "$user"
+    db_update "$user" 6 "$st" 7 "$until_ts"
+    cmd_sync_iptables
+    if [[ "$until_ts" -gt 0 ]]; then
+        echo "[+] Akun '${user}' dikunci (${st}) sampai $(date -d "@${until_ts}" +"%Y-%m-%d %H:%M")."
+    else
+        echo "[+] Akun '${user}' dikunci (${st})."
+    fi
+}
+
+cmd_unlock() {
+    local user="$1"
+    need_user "$user"
+    passwd -u "$user" >/dev/null 2>&1 || true
+    db_update "$user" 6 ACTIVE 7 0
+    cmd_sync_iptables
+    echo "[+] Akun '${user}' dibuka kembali (ACTIVE)."
+}
+
+# renew <user> <hari> [kuota_gb]  — masa aktif dihitung dari sekarang, pemakaian kuota di-reset ke 0
+cmd_renew() {
+    local user="$1" days="$2" q="${3:-}"
+    [[ ! "$days" =~ ^[0-9]+$ || "$days" -le 0 ]] && { echo "Masa aktif harus angka positif (hari)."; exit 1; }
+    [[ -n "$q" && ! "$q" =~ ^[0-9]+$ ]] && { echo "Kuota harus angka (GB, 0 = unlimited)."; exit 1; }
+    need_user "$user"
+    local new_exp=$(( $(date +%s) + days * 86400 ))
+    echo 0 > "${USAGE_DIR}/ssh_${user}.bytes"
+    chage -E "$(date -d "@${new_exp}" +"%Y-%m-%d")" "$user"
+    passwd -u "$user" >/dev/null 2>&1 || true
+    if [[ -n "$q" ]]; then db_update "$user" 3 "$new_exp" 5 "$q" 6 ACTIVE 7 0
+    else db_update "$user" 3 "$new_exp" 6 ACTIVE 7 0; fi
+    cmd_sync_iptables
+    echo "[+] Akun '${user}' di-renew sampai $(date -d "@${new_exp}" +"%Y-%m-%d"), kuota di-reset ke 0${q:+ (limit baru: $([[ "$q" -eq 0 ]] && echo Unlimited || echo "${q}GB"))}."
+}
+
+cmd_edit_ip() {
+    local user="$1" n="$2"
+    [[ ! "$n" =~ ^[0-9]+$ ]] && { echo "Limit IP harus angka (0 = unlimited)."; exit 1; }
+    need_user "$user"
+    db_update "$user" 4 "$n"
+    echo "[+] Limit IP '${user}' => $([[ "$n" -eq 0 ]] && echo Unlimited || echo "${n} IP")."
+}
+
+# edit-quota <user> <N | +N>  — tidak me-reset pemakaian. "+50" menambah dari limit sekarang.
+cmd_edit_quota() {
+    local user="$1" val="$2" row cur new
+    need_user "$user"
+    row=$(row_of "$user"); IFS='|' read -r _ _ _ _ cur _ _ <<< "$row"; cur=${cur:-0}
+    if [[ "$val" =~ ^\+[0-9]+$ ]]; then new=$((cur + ${val#+}))
+    elif [[ "$val" =~ ^[0-9]+$ ]]; then new="$val"
+    else echo "Format: angka (limit baru) atau +angka (tambah GB). 0 = unlimited."; exit 1; fi
+    db_update "$user" 5 "$new"
+    cmd_sync_iptables
+    echo "[+] Limit kuota '${user}': ${cur}GB => $([[ "$new" -eq 0 ]] && echo Unlimited || echo "${new}GB") (pemakaian: $(fmt_used "$(get_bytes "ssh_${user}")"))."
+}
+
+cmd_debug() {
+    echo "== cron guard";  cat /etc/cron.d/tunnel-limit-guard 2>&1 | head -3
+    echo "== log guard";   tail -n 5 /var/log/tunnel-limit.log 2>&1
+    echo "== iptables TUNNEL_BLOCK"; iptables -L TUNNEL_BLOCK -vnx 2>&1 | head -8
+    echo "== ss sshd";     ss -Htinp state established $SSH_PORT_FILTER 2>&1 | head -6
+    echo "== ss_scan (user peer bytes)"; ss_scan | head
+    echo "== sesi terdeteksi (user key)"; ssh_sessions | head
+    echo "== login-counts"; cmd_login_counts
+    echo "== openvpn status (udp/tcp)"; grep -c '^CLIENT_LIST' "$OVPN_STATUS" 2>&1 || true; grep -c '^CLIENT_LIST' "$OVPN_TCP_STATUS" 2>&1 || true; grep -m1 -n 'status-version' /etc/openvpn/server.conf /etc/openvpn/tcp.conf 2>&1 || true
+    echo "== usage files"; ls -l "$USAGE_DIR" 2>&1 | head -8
+}
+
+
+# Pulihkan ssh-accounts.db bila terpotong 0 byte dari akun /bin/false aktif & arsip /var/www/html/ssh-*.txt
+cmd_rebuild_db() {
+    if [[ -s "$DB_PATH" ]]; then
+        return 0
+    fi
+    local tmp u pass lip qgb exp st lock_st hf p_val l_val q_val e_val c_exp count=0
+    tmp=$(mktemp)
+    for u in $(awk -F: '$3>=1000 && $3<65534 && $7=="/bin/false" {print $1}' /etc/passwd); do
+        pass="***"; lip=0; qgb=0; exp=""; st="ACTIVE"
+        lock_st=$(passwd -S "$u" 2>/dev/null | awk '{print $2}' || true)
+        [[ "$lock_st" == "L" ]] && st="LOCKED"
+        hf="/var/www/html/ssh-${u}.txt"
+        if [[ -s "$hf" ]]; then
+            p_val=$(awk -F': ' '/^[[:space:]]*Password[[:space:]]*:/{print $2; exit}' "$hf" | tr -d '\r' || true)
+            [[ -n "$p_val" ]] && pass="$p_val"
+            l_val=$(awk -F': ' '/^[[:space:]]*Limit IP[[:space:]]*:/{print $2; exit}' "$hf" | tr -d '\r' | awk '{print $1}' || true)
+            [[ "$l_val" =~ ^[0-9]+$ ]] && lip="$l_val"
+            q_val=$(awk -F': ' '/^[[:space:]]*Quota[[:space:]]*:/{print $2; exit}' "$hf" | tr -d '\r' | sed -n 's|.*/[[:space:]]*\([0-9][0-9]*\)GB.*|\1|p' || true)
+            [[ "$q_val" =~ ^[0-9]+$ ]] && qgb="$q_val"
+            e_val=$(awk -F': ' '/^[[:space:]]*Expired[[:space:]]*:/{print $2; exit}' "$hf" | tr -d '\r' | sed -nE 's/.*\(([0-9]{4}-[0-9]{2}-[0-9]{2}([[:space:]][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?)\).*/\1/p' || true)
+            if [[ -n "$e_val" ]]; then
+                [[ "$e_val" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && e_val="${e_val} 23:59:59"
+                exp=$(date -d "$e_val" +%s 2>/dev/null || true)
+            fi
+        fi
+        if [[ -z "$exp" ]]; then
+            c_exp=$(chage -l "$u" 2>/dev/null | awk -F': ' '/Account expires/{print $2; exit}' || true)
+            if [[ -n "$c_exp" && "$c_exp" != "never" ]]; then
+                exp=$(date -d "$c_exp 23:59:59" +%s 2>/dev/null || true)
+            fi
+        fi
+        [[ -z "$exp" ]] && exp=$(( $(date +%s) + 86400 ))
+        printf '%s|%s|%s|%s|%s|%s|0\n' "$u" "$pass" "$exp" "$lip" "$qgb" "$st" >> "$tmp"
+        count=$((count + 1))
+    done
+    if [[ "$count" -gt 0 ]]; then
+        safe_write_file "$DB_PATH" "$tmp" 600
+        echo "[+] Dipulihkan ${count} akun SSH ke ${DB_PATH}."
+    fi
+    rm -f "$tmp"
+}
+
+case "${1:-}" in
+    debug)      cmd_debug ;;
+    add)        [[ $# -lt 5 || $# -gt 7 ]] && { echo "Usage: ssh-mgr add <user> <pass> <val> <d|m> [limit_ip] [quota_gb]"; exit 1; }
+                cmd_add "$2" "$3" "$4" "$5" "${6:-0}" "${7:-0}" ;;
+    del)        [[ $# -ne 2 ]] && { echo "Usage: ssh-mgr del <user>"; exit 1; }; cmd_del "$2" ;;
+    lock)       [[ $# -lt 2 || $# -gt 4 ]] && { echo "Usage: ssh-mgr lock <user> [status] [lock_until]"; exit 1; }
+                cmd_lock "$2" "${3:-LOCKED}" "${4:-0}" ;;
+    unlock)     [[ $# -ne 2 ]] && { echo "Usage: ssh-mgr unlock <user>"; exit 1; }; cmd_unlock "$2" ;;
+    renew)      [[ $# -lt 3 || $# -gt 4 ]] && { echo "Usage: ssh-mgr renew <user> <hari> [kuota_gb]"; exit 1; }
+                cmd_renew "$2" "$3" "${4:-}" ;;
+    edit-ip)    [[ $# -ne 3 ]] && { echo "Usage: ssh-mgr edit-ip <user> <limit_ip>"; exit 1; }; cmd_edit_ip "$2" "$3" ;;
+    edit-quota) [[ $# -ne 3 ]] && { echo "Usage: ssh-mgr edit-quota <user> <gb|+gb>"; exit 1; }; cmd_edit_quota "$2" "$3" ;;
+    check-users|check-login) cmd_check_users ;;
+    list)       cmd_list ;;
+    list-locked) cmd_list_locked ;;
+    expired)    cmd_expired "${2:-}" ;;
+    details)    [[ $# -ne 2 ]] && { echo "Usage: ssh-mgr details <user>"; exit 1; }; cmd_details "$2" ;;
+    kick)       [[ $# -ne 2 ]] && { echo "Usage: ssh-mgr kick <user>"; exit 1; }; cmd_kick "$2" ;;
+    kick-idle)  cmd_kick_idle "${2:-}" ;;
+    login-counts) cmd_login_counts ;;
+    ovpn-account) cmd_ovpn_account ;;
+    ensure-openvpn) cmd_ensure_openvpn ;;
+    sync-iptables) cmd_sync_iptables ;;
+    rebuild-db) cmd_rebuild_db ;;
+    *) echo "Usage: ssh-mgr <add|del|lock|unlock|renew|edit-ip|edit-quota|check-users|list|list-locked|expired|details|kick|login-counts|ovpn-account|ensure-openvpn|sync-iptables|rebuild-db>"; exit 1 ;;
+esac

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# =====================================================================
+# LIMIT GUARD — dijalankan cron tiap menit
+#  - Limit IP  : akun yang melebihi batas di-kick lalu di-lock LOCK_HOURS jam
+#                (otomatis dibuka lagi setelah waktunya habis)
+#  - Kuota     : akun TIDAK di-lock; internetnya diblokir (tetap konek, timeout)
+#  - Expired   : saat exp akun SSH & Xray di-lock (masih bisa renew),
+#                lalu dihapus permanen setelah EXPIRED_PURGE_DAYS hari
+#                (trial-* langsung dihapus saat exp)
+# =====================================================================
+set -uo pipefail
+# shellcheck disable=SC1090
+source "${TUNNEL_LIB:-/usr/local/lib/tunnel-lib}"
+
+SSH_DB="${SSH_DB:-/etc/tunnel/ssh-accounts.db}"
+XRAY_DB="${XRAY_DB:-/usr/local/etc/xray/accounts.db}"
+LOG_FILE="${LOG_FILE:-/var/log/tunnel-limit.log}"
+DIRTY_FLAG="/run/xray-mgr.dirty"
+SSHM=/usr/local/bin/ssh-mgr
+XRAYM=/usr/local/bin/xray-mgr
+
+mkdir -p "$USAGE_DIR"
+touch "$SSH_DB" "$XRAY_DB" "$LOG_FILE"
+log_event() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"; }
+
+NOW=$(date +%s)
+LOCK_SECS=$((LOCK_HOURS * 3600))
+LOCK_UNTIL=$((NOW + LOCK_SECS))
+PURGE_SECS=$((EXPIRED_PURGE_DAYS * 86400))
+
+# ============================ SSH / WS / OPENVPN ============================
+"$SSHM" ovpn-account >/dev/null 2>&1 || true
+"$SSHM" sync-iptables >/dev/null 2>&1 || true     # hitung kuota + (un)block internet
+while IFS= read -r idle_line; do
+    [[ -n "$idle_line" ]] && log_event "$idle_line"
+done < <("$SSHM" kick-idle 2>/dev/null || true)
+
+declare -A SC=()
+while read -r u c; do [[ -n "$u" ]] && SC["$u"]="$c"; done < <("$SSHM" login-counts 2>/dev/null)
+
+while IFS='|' read -r user _p exp lip qgb st lu; do
+    [[ -z "$user" ]] && continue
+    [[ "${exp:-}" =~ ^[0-9]+$ ]] || continue
+    [[ "${lip:-0}" =~ ^[0-9]+$ ]] || lip=0
+    [[ "${qgb:-0}" =~ ^[0-9]+$ ]] || qgb=0
+    [[ "${lu:-0}" =~ ^[0-9]+$ ]] || lu=0
+    st=${st:-ACTIVE}
+
+    # Legacy: versi lama mengunci akun saat kuota habis; sekarang cukup diblokir internetnya
+    if [[ "$st" == "LOCKED_QUOTA" ]]; then
+        "$SSHM" unlock "$user" >/dev/null 2>&1 || true
+        log_event "SSH legacy LOCKED_QUOTA dibuka (kini diblokir internet): $user"
+        st="ACTIVE"
+    fi
+
+    if [[ "$exp" -le "$NOW" ]]; then
+        if [[ "$user" == trial-* || "$EXPIRED_PURGE_DAYS" -eq 0 || $((exp + PURGE_SECS)) -le "$NOW" ]]; then
+            "$SSHM" del "$user" >/dev/null 2>&1 || true
+            log_event "SSH EXPIRED dihapus permanen (tenggang ${EXPIRED_PURGE_DAYS}h): $user"
+        elif [[ "$st" != "EXPIRED" && "$st" != "LOCKED" ]]; then
+            "$SSHM" lock "$user" "EXPIRED" >/dev/null 2>&1 || true
+            log_event "SSH EXPIRED locked (auto-hapus ${EXPIRED_PURGE_DAYS} hari lagi): $user"
+        fi
+        continue
+    fi
+
+    # Auto-unlock setelah masa lock Limit IP habis
+    if [[ "$st" == "LOCKED_IP" ]]; then
+        if [[ "$lu" -gt 0 && "$lu" -le "$NOW" ]]; then
+            "$SSHM" unlock "$user" >/dev/null 2>&1 || true
+            log_event "SSH LOCK_IP selesai, dibuka: $user"
+            st="ACTIVE"
+        else
+            continue
+        fi
+    fi
+    [[ "$st" != "ACTIVE" ]] && continue
+
+    if [[ "$LIMIT_IP_ENABLED" -eq 1 && "$lip" -gt 0 ]]; then
+        cnt=${SC[$user]:-0}
+        if [[ "$cnt" -gt "$lip" ]]; then
+            if [[ "$AUTO_KILL_LOCK" -eq 1 ]]; then
+                "$SSHM" lock "$user" "LOCKED_IP" "$LOCK_UNTIL" >/dev/null 2>&1 || true
+                log_event "SSH IP LIMIT (${cnt}/${lip}) locked ${LOCK_HOURS} jam: $user"
+            else
+                "$SSHM" kick "$user" >/dev/null 2>&1 || true
+                log_event "SSH IP LIMIT (${cnt}/${lip}) kicked: $user"
+            fi
+        fi
+    fi
+done < <(cat "$SSH_DB")
+
+# ================================== XRAY ===================================
+if command -v xray >/dev/null 2>&1 && systemctl is-active xray >/dev/null 2>&1; then
+    export XRAY_NO_RESTART=1
+    rm -f "$DIRTY_FLAG"
+
+    "$XRAYM" ensure-config >/dev/null 2>&1 || true   # self-heal: access log + outbound blocked
+    "$XRAYM" accounting >/dev/null 2>&1 || true
+    while IFS= read -r cl_line; do
+        [[ -n "$cl_line" ]] && log_event "$cl_line"
+    done < <("$XRAYM" cleanup 2>/dev/null || true)
+
+    declare -A XC=()
+    while read -r e c; do [[ -n "$e" ]] && XC["$e"]="$c"; done < <("$XRAYM" login-counts 2>/dev/null)
+
+    while IFS='|' read -r proto user _uid exp lip qgb st lu; do
+        [[ -z "$proto" || -z "$user" ]] && continue
+        [[ "${lip:-0}" =~ ^[0-9]+$ ]] || lip=0
+        [[ "${lu:-0}" =~ ^[0-9]+$ ]] || lu=0
+        st=${st:-ACTIVE}
+        email="${proto}_${user}"
+
+        if [[ "$st" == "LOCKED_QUOTA" ]]; then
+            "$XRAYM" unlock "$proto" "$user" >/dev/null 2>&1 || true
+            log_event "XRAY legacy LOCKED_QUOTA dibuka (kini diblokir internet): $email"
+            st="ACTIVE"
+        fi
+
+        if [[ "$st" == "LOCKED_IP" ]]; then
+            if [[ "$lu" -gt 0 && "$lu" -le "$NOW" ]]; then
+                "$XRAYM" unlock "$proto" "$user" >/dev/null 2>&1 || true
+                log_event "XRAY LOCK_IP selesai, dibuka: $email"
+                st="ACTIVE"
+            else
+                continue
+            fi
+        fi
+        [[ "$st" != "ACTIVE" ]] && continue
+
+        if [[ "$LIMIT_IP_ENABLED" -eq 1 && "$lip" -gt 0 ]]; then
+            cnt=${XC[$email]:-0}
+            if [[ "$cnt" -gt "$lip" ]]; then
+                if [[ "$AUTO_KILL_LOCK" -eq 1 ]]; then
+                    "$XRAYM" lock "$proto" "$user" "LOCKED_IP" "$LOCK_UNTIL" >/dev/null 2>&1 || true
+                    log_event "XRAY IP LIMIT (${cnt}/${lip}) locked ${LOCK_HOURS} jam: $email"
+                else
+                    touch "$DIRTY_FLAG"
+                    log_event "XRAY IP LIMIT (${cnt}/${lip}) kicked: $email"
+                fi
+            fi
+        fi
+    done < <(cat "$XRAY_DB")
+
+    # Blokir/unblokir internet akun yang kuotanya habis/ditambah
+    "$XRAYM" sync-block >/dev/null 2>&1 || true
+    "$XRAYM" trim-log >/dev/null 2>&1 || true
+
+    # Semua perubahan dikumpulkan -> restart xray sekali saja
+    if [[ -f "$DIRTY_FLAG" ]]; then
+        rm -f "$DIRTY_FLAG"
+        systemctl reset-failed xray >/dev/null 2>&1 || true
+        systemctl restart xray >/dev/null 2>&1 || true
+        date +%s > "${USAGE_DIR}/xray_reset.ts" 2>/dev/null || true
+    fi
+fi

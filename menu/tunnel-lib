@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# =====================================================================
+# TUNNEL LIB — fungsi bersama untuk menu, ssh-mgr, xray-mgr, limit-guard
+# =====================================================================
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CONF_FILE="${CONF_FILE:-/etc/tunnel/config.conf}"
+USAGE_DIR="${USAGE_DIR:-/etc/tunnel/usage}"
+GB=1073741824
+
+CLIENT_NAME="Doctor Barmods"; SCRIPT_NAME=""; THEME="blue"
+BUG_HOST="Masukan_Bug"; WS_RESPONSE="Switching Protocols"; WS_RESPONSE_COLOR=""; BACKEND_URL=""; REPO_URL=""
+LIMIT_IP_ENABLED=1; LIMIT_QUOTA_ENABLED=1; AUTO_KILL_LOCK=1; LOCK_HOURS=3; EXPIRED_PURGE_DAYS=5; IDLE_DISCONNECT_ENABLED=0; IDLE_KICK_MINS=5; AUTO_CLEAN_LOGS=1; AUTO_CLEAN_HOURS=6; LOW_RAM_MODE=0
+# shellcheck disable=SC1090
+[[ -f "$CONF_FILE" ]] && source "$CONF_FILE"
+CLIENT_NAME="${CLIENT_NAME:-Doctor Barmods}"
+SCRIPT_NAME="${SCRIPT_NAME:-$CLIENT_NAME}"
+BUG_HOST="${BUG_HOST:-Masukan_Bug}"
+WS_RESPONSE="${WS_RESPONSE:-Switching Protocols}"
+WS_RESPONSE_COLOR="${WS_RESPONSE_COLOR:-}"
+LOCK_HOURS="${LOCK_HOURS:-3}"
+[[ "$LOCK_HOURS" =~ ^[0-9]+$ && "$LOCK_HOURS" -gt 0 ]] || LOCK_HOURS=3
+EXPIRED_PURGE_DAYS="${EXPIRED_PURGE_DAYS:-5}"
+[[ "$EXPIRED_PURGE_DAYS" =~ ^[0-9]+$ ]] || EXPIRED_PURGE_DAYS=5
+IDLE_DISCONNECT_ENABLED="${IDLE_DISCONNECT_ENABLED:-0}"
+[[ "$IDLE_DISCONNECT_ENABLED" == "1" ]] || IDLE_DISCONNECT_ENABLED=0
+IDLE_KICK_MINS="${IDLE_KICK_MINS:-5}"
+[[ "$IDLE_KICK_MINS" =~ ^[0-9]+$ && "$IDLE_KICK_MINS" -gt 0 ]] || IDLE_KICK_MINS=5
+AUTO_CLEAN_LOGS="${AUTO_CLEAN_LOGS:-1}"
+[[ "$AUTO_CLEAN_LOGS" == "0" ]] || AUTO_CLEAN_LOGS=1
+AUTO_CLEAN_HOURS="${AUTO_CLEAN_HOURS:-6}"
+[[ "$AUTO_CLEAN_HOURS" =~ ^[0-9]+$ && "$AUTO_CLEAN_HOURS" -gt 0 && "$AUTO_CLEAN_HOURS" -le 24 ]] || AUTO_CLEAN_HOURS=6
+LOW_RAM_MODE="${LOW_RAM_MODE:-0}"
+[[ "$LOW_RAM_MODE" == "1" ]] || LOW_RAM_MODE=0
+
+WH='\033[1;37m'; GR='\033[0;32m'; RD='\033[0;31m'; YL='\033[0;33m'; NC='\033[0m'
+case "${THEME:-blue}" in
+    cyan)   TH='\033[1;36m'; TH2='\033[0;36m' ;;
+    purple) TH='\033[1;35m'; TH2='\033[0;35m' ;;
+    green)  TH='\033[1;32m'; TH2='\033[0;32m' ;;
+    red)    TH='\033[1;31m'; TH2='\033[0;31m' ;;
+    yellow) TH='\033[1;33m'; TH2='\033[0;33m' ;;
+    *)      TH='\033[1;34m'; TH2='\033[0;34m' ;;
+esac
+DBL="════════════════════════════════════════════════════════════"
+SGL="────────────────────────────────────────────────────────────"
+
+lib_center() {
+    local txt="$1" col="${2:-$TH}" pad
+    pad=$(( (60 - ${#txt}) / 2 )); [[ $pad -lt 0 ]] && pad=0
+    printf "%b%*s%s%b\n" "$col" "$pad" "" "$txt" "$NC"
+}
+
+get_bytes() {  # get_bytes <key>  (ssh_user | xray_proto_user)
+    local v=""
+    [[ -f "${USAGE_DIR}/$1.bytes" ]] && v=$(cat "${USAGE_DIR}/$1.bytes" 2>/dev/null || true)
+    [[ "$v" =~ ^[0-9]+$ ]] || v=0
+    echo "$v"
+}
+
+# quota_is_full <used_bytes> <quota_gb>  -> 0 (true) bila kuota aktif & habis
+quota_is_full() {
+    [[ "${LIMIT_QUOTA_ENABLED:-1}" -eq 1 && "${2:-0}" -gt 0 ]] || return 1
+    [[ "${1:-0}" -ge $(( $2 * GB )) ]]
+}
+
+fmt_used() {
+    awk -v b="${1:-0}" 'BEGIN{ if (b>=1073741824) printf "%.2fGB", b/1073741824; else if (b>=1048576) printf "%.1fMB", b/1048576; else printf "%.0fKB", b/1024 }'
+}
+
+fmt_remaining() {  # detik -> "2j 15m" atau "3h 2j"
+    awk -v s="${1:-0}" 'BEGIN{ if(s<0)s=0; if(s>=86400) printf "%dh %dj", int(s/86400), int((s%86400)/3600); else printf "%dj %dm", int(s/3600), int((s%3600)/60) }'
+}
+
+# render_users_table "<JUDUL>"  <- stdin: user|used_bytes|quota_gb|limit_ip|login_ip|status
+render_users_table() {
+    local title="$1" user used qgb lip login st online=0
+    local q_str ip_str lg_str ucol qcol lcol
+    echo -e "${TH}${DBL}${NC}"
+    lib_center "[ ${title} ]" "$TH"
+    echo -e "${TH}${DBL}${NC}"
+    printf "${YL}%-18s %-17s %-9s %s${NC}\n" "USERNAME" "KUOTA" "LIMIT IP" "LOGIN IP"
+    echo -e "${TH2}${SGL}${NC}"
+    while IFS='|' read -r user used qgb lip login st; do
+        [[ -z "$user" ]] && continue
+        used=${used:-0}; qgb=${qgb:-0}; lip=${lip:-0}; login=${login:-0}
+        if [[ "$qgb" -eq 0 ]]; then q_str="$(fmt_used "$used")/Unl"; else q_str="$(fmt_used "$used")/${qgb}GB"; fi
+        if [[ "$lip" -eq 0 ]]; then ip_str="Unl"; else ip_str="${lip} IP"; fi
+        lg_str="${login} IP"
+        ucol="$WH"; [[ "${st:-ACTIVE}" != "ACTIVE" ]] && ucol="$RD"
+        qcol="$GR"; quota_is_full "$used" "$qgb" && qcol="$RD"
+        lcol="$GR"; [[ "$lip" -gt 0 && "$login" -gt "$lip" ]] && lcol="$RD"
+        printf "%b%-18s%b %b%-17s%b %b%-9s%b %b%s%b\n" \
+            "$ucol" "${user:0:17}" "$NC" "$qcol" "$q_str" "$NC" "$GR" "$ip_str" "$NC" "$lcol" "$lg_str" "$NC"
+        [[ "$login" -gt 0 ]] && online=$((online + 1))
+    done
+    echo -e "${TH2}${SGL}${NC}"
+    printf "%b%*s%s%b %s%b\n" "$WH" 20 "" "$online" "$TH" "[ USER ONLINE ]" "$NC"
+    echo -e "${TH2}${SGL}${NC}"
+    lib_center "SCRIPT BY ${SCRIPT_NAME}" "$TH"
+    echo -e "${TH}${DBL}${NC}"
+}
+
+# safe_write_file <dst> <src_tmp> [mode] [--allow-empty]
+# Tulis atomik pada filesystem yang sama agar file DB/config tidak terpotong 0 byte saat disk penuh.
+safe_write_file() {
+    local dst="$1" src="$2" mode="${3:-}" allow_empty=0
+    if [[ "${4:-}" == "--allow-empty" ]]; then
+        allow_empty=1
+    elif [[ "$mode" == "--allow-empty" ]]; then
+        allow_empty=1
+        mode=""
+    fi
+    [[ -f "$src" ]] || return 1
+    if [[ "$allow_empty" -ne 1 && ! -s "$src" ]]; then
+        return 1
+    fi
+    local dir base stage
+    dir=$(dirname "$dst")
+    base=$(basename "$dst")
+    mkdir -p "$dir" || return 1
+    stage=$(mktemp "${dir}/.${base}.XXXXXX") || return 1
+    if ! cp -f "$src" "$stage" 2>/dev/null; then
+        rm -f "$stage"
+        return 1
+    fi
+    if [[ "$allow_empty" -ne 1 && ! -s "$stage" ]]; then
+        rm -f "$stage"
+        return 1
+    fi
+    if [[ -n "$mode" ]]; then
+        chmod "$mode" "$stage" 2>/dev/null || true
+    elif [[ -f "$dst" ]]; then
+        chmod --reference="$dst" "$stage" 2>/dev/null || true
+    fi
+    mv -f "$stage" "$dst"
+}
+
+safe_write_json() {
+    local dst="$1" src="$2" mode="${3:-644}"
+    [[ -s "$src" ]] || return 1
+    jq empty "$src" >/dev/null 2>&1 || return 1
+    safe_write_file "$dst" "$src" "$mode"
+}
