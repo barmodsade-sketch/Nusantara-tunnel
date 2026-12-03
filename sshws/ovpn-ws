@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+CONF_FILE="${CONF_FILE:-/etc/tunnel/config.conf}"
+OVPN_WS_TARGET="${OVPN_WS_TARGET:-127.0.0.1:1194}"
+
+WS_RESPONSE="Switching Protocols"
+WS_RESPONSE_COLOR=""
+IDLE_DISCONNECT_ENABLED=0
+IDLE_KICK_MINS=5
+
+unescape_conf_val() {
+    local s="$1"
+    s="${s//\\\"/\"}"
+    s="${s//\\\$/\$}"
+    s="${s//\\\`/\`}"
+    s="${s//\\\\/\\}"
+    printf '%s' "$s"
+}
+
+resolve_ws_color_hex() {
+    local raw="${1:-}" c
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    c="${raw^^}"
+    case "$c" in
+        ""|NONE|DEFAULT|OFF|POLOS) printf '' ;;
+        RED|MERAH)                 printf '#FF3B30' ;;
+        GREEN|HIJAU)               printf '#00E676' ;;
+        LIME)                      printf '#76FF03' ;;
+        BLUE|BIRU)                 printf '#2979FF' ;;
+        CYAN|AQUA|BIRU_MUDA)       printf '#00E5FF' ;;
+        YELLOW|KUNING)             printf '#FFD600' ;;
+        GOLD|EMAS)                 printf '#FFC107' ;;
+        ORANGE|ORANYE)             printf '#FF9100' ;;
+        PURPLE|UNGU)               printf '#D500F9' ;;
+        MAGENTA)                   printf '#FF00FF' ;;
+        PINK|MERAH_MUDA)           printf '#FF4081' ;;
+        WHITE|PUTIH)               printf '#FFFFFF' ;;
+        GRAY|GREY|ABU)             printf '#B0BEC5' ;;
+        *)
+            local hex="${c#\#}"
+            if [[ "$hex" =~ ^[0-9A-F]{6}$ ]]; then
+                printf '#%s' "$hex"
+            elif [[ "$hex" =~ ^[0-9A-F]{3}$ ]]; then
+                printf '#%s%s%s%s%s%s' "${hex:0:1}" "${hex:0:1}" "${hex:1:1}" "${hex:1:1}" "${hex:2:1}" "${hex:2:1}"
+            else
+                printf ''
+            fi
+            ;;
+    esac
+}
+
+if [[ -r "$CONF_FILE" ]]; then
+    while IFS='=' read -r k v || [[ -n "$k" ]]; do
+        k="${k%$'\r'}"; v="${v%$'\r'}"
+        v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+        v="$(unescape_conf_val "$v")"
+        case "$k" in
+            WS_RESPONSE) [[ -n "$v" ]] && WS_RESPONSE="$v" ;;
+            WS_RESPONSE_COLOR) WS_RESPONSE_COLOR="$v" ;;
+            IDLE_DISCONNECT_ENABLED) [[ "$v" == "1" ]] && IDLE_DISCONNECT_ENABLED=1 ;;
+            IDLE_KICK_MINS) [[ "$v" =~ ^[0-9]+$ && "$v" -gt 0 ]] && IDLE_KICK_MINS="$v" ;;
+        esac
+    done < "$CONF_FILE"
+fi
+
+WS_RESPONSE="${WS_RESPONSE//$'\r'/}"
+WS_RESPONSE="${WS_RESPONSE//$'\n'/}"
+WS_COLOR_HEX="$(resolve_ws_color_hex "$WS_RESPONSE_COLOR")"
+WS_RESP_OUT="$WS_RESPONSE"
+if [[ -n "$WS_COLOR_HEX" && "${WS_RESPONSE,,}" != *"<font"* ]]; then
+    WS_RESP_OUT="<font color=\"${WS_COLOR_HEX}\">${WS_RESPONSE}</font>"
+fi
+
+WS_KEY=""
+GOT_REQ=0
+while IFS= read -r -t 10 line; do
+    line="${line%$'\r'}"
+    [[ -z "$line" ]] && break
+    GOT_REQ=1
+    if [[ "${line,,}" == sec-websocket-key:* ]]; then
+        WS_KEY="${line#*:}"
+        WS_KEY="${WS_KEY#"${WS_KEY%%[![:space:]]*}"}"
+        WS_KEY="${WS_KEY%"${WS_KEY##*[![:space:]]}"}"
+    fi
+done
+
+[[ "$GOT_REQ" -eq 0 ]] && exit 0
+
+if [[ -n "$WS_KEY" ]]; then
+    ACCEPT=$(printf '%s' "${WS_KEY}258EAFA5-E914-47DA-95CA-C5AB0DC85B11" | openssl dgst -sha1 -binary | base64)
+    printf 'HTTP/1.1 101 %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n' "$WS_RESP_OUT" "$ACCEPT"
+else
+    printf 'HTTP/1.1 101 %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n' "$WS_RESP_OUT"
+fi
+
+if [[ "$IDLE_DISCONNECT_ENABLED" -eq 1 ]]; then
+    exec /usr/bin/socat -T "$((IDLE_KICK_MINS * 60))" STDIO "TCP:${OVPN_WS_TARGET}"
+else
+    exec /usr/bin/socat STDIO "TCP:${OVPN_WS_TARGET}"
+fi

@@ -1,0 +1,10 @@
+[Unit]
+Description=OHP Server for OpenSSH (port 8181 -> 127.0.0.1:22)
+After=network.target ssh.service
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:8181,reuseaddr,fork EXEC:"/usr/local/bin/ohp-handler 127.0.0.1 22"
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

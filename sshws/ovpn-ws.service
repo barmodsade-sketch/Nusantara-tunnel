@@ -1,0 +1,10 @@
+[Unit]
+Description=OpenVPN WebSocket Proxy (socat + Bash on 127.0.0.1:2083)
+After=network.target openvpn@tcp.service
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:2083,bind=127.0.0.1,reuseaddr,fork EXEC:/usr/local/bin/ovpn-ws
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

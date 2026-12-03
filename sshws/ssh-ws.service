@@ -1,0 +1,10 @@
+[Unit]
+Description=SSH WebSocket Enhanced Proxy (socat + Bash on 127.0.0.1:2082)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:2082,bind=127.0.0.1,reuseaddr,fork EXEC:/usr/local/bin/ssh-ws
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

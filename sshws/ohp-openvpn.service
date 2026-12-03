@@ -1,0 +1,10 @@
+[Unit]
+Description=OHP Server for OpenVPN TCP (port 8383 -> 127.0.0.1:1194)
+After=network.target openvpn@tcp.service
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:8383,reuseaddr,fork EXEC:"/usr/local/bin/ohp-handler 127.0.0.1 1194"
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
